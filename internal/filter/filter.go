@@ -11,6 +11,7 @@ package filter
 
 import (
 	"bytes"
+	"fmt"
 	"log"
 	"os"
 	"strconv"
@@ -34,8 +35,9 @@ func New(user string, m *rules.Matcher) *Filter {
 	return &Filter{user: user, m: m, debug: debug}
 }
 
-// Process returns line for keep, or nil for drop.
-func (f *Filter) Process(line []byte) []byte {
+// ProcessResponse returns line for keep, or nil for drop.
+// This handles server responses (LIST, LSUB, STATUS).
+func (f *Filter) ProcessResponse(line []byte) []byte {
 	if f == nil || f.m == nil || len(line) == 0 {
 		return line
 	}
@@ -55,6 +57,271 @@ func (f *Filter) Process(line []byte) []byte {
 		return nil
 	}
 	return line
+}
+
+// CheckCommand checks if a client command should be blocked.
+// Returns a synthetic NO response if blocked, empty string if allowed.
+func (f *Filter) CheckCommand(line []byte) string {
+	if f == nil || f.m == nil || len(line) == 0 {
+		return ""
+	}
+
+	cmd, folder, ok := parseCommand(line)
+	if !ok {
+		return ""
+	}
+
+	// For RENAME, check both source and destination (separated by \x00)
+	if cmd == "RENAME" && len(folder) > 0 {
+		parts := strings.SplitN(folder, "\x00", 2)
+		for _, part := range parts {
+			if part == "" {
+				continue
+			}
+			decoded, err := utf7.Encoding.NewDecoder().String(part)
+			if err != nil {
+				decoded = part
+			}
+			hide, _ := f.m.HideDecision(decoded)
+			if f.debug {
+				log.Printf("filter: user=%q command=%q mailbox=%q hidden=%t", f.user, cmd, decoded, hide)
+			}
+			if hide {
+				tag := extractTag(line)
+				return fmt.Sprintf("%s NO [MAILBOXUNAVAILABLE] Access denied to hidden mailbox\r\n", tag)
+			}
+		}
+		return ""
+	}
+
+	decoded, err := utf7.Encoding.NewDecoder().String(folder)
+	if err != nil {
+		decoded = folder
+	}
+
+	hide, _ := f.m.HideDecision(decoded)
+	if f.debug {
+		log.Printf("filter: user=%q command=%q mailbox=%q hidden=%t", f.user, cmd, decoded, hide)
+	}
+
+	if hide {
+		tag := extractTag(line)
+		return fmt.Sprintf("%s NO [MAILBOXUNAVAILABLE] Access denied to hidden mailbox\r\n", tag)
+	}
+	return ""
+}
+
+// extractTag extracts the command tag from the beginning of a line.
+func extractTag(line []byte) string {
+	line = bytes.TrimSpace(line)
+	for i, b := range line {
+		if b == ' ' || b == '\t' {
+			return string(line[:i])
+		}
+	}
+	return "*"
+}
+
+// parseCommand extracts the command name and mailbox/folder argument from a client command.
+// Returns (command, folder, ok). Handles SELECT, EXAMINE, CREATE, DELETE, RENAME,
+// APPEND, COPY, MOVE, SUBSCRIBE, UNSUBSCRIBE.
+func parseCommand(line []byte) (cmd, folder string, ok bool) {
+	line = bytes.TrimSpace(line)
+	
+	// Find tag (first space-delimited token)
+	tagEnd := bytes.IndexByte(line, ' ')
+	if tagEnd < 0 {
+		return "", "", false
+	}
+	
+	rest := line[tagEnd+1:]
+	rest = bytes.TrimLeft(rest, " \t")
+	
+	// Find command (second token)
+	cmdEnd := bytes.IndexByte(rest, ' ')
+	if cmdEnd < 0 {
+		return "", "", false
+	}
+	
+	cmd = strings.ToUpper(string(rest[:cmdEnd]))
+	args := rest[cmdEnd+1:]
+	
+	// Commands that take a single mailbox argument
+	singleArgCmds := map[string]bool{
+		"SELECT":      true,
+		"EXAMINE":     true,
+		"CREATE":      true,
+		"DELETE":      true,
+		"SUBSCRIBE":   true,
+		"UNSUBSCRIBE": true,
+	}
+	
+	if singleArgCmds[cmd] {
+		folder, ok = extractMailbox(args)
+		return cmd, folder, ok
+	}
+	
+	// RENAME takes two mailbox arguments: old new
+	// Block if EITHER source or destination is hidden
+	if cmd == "RENAME" {
+		oldMb, ok := extractMailbox(args)
+		if !ok {
+			return cmd, "", false
+		}
+		// Find where second argument starts
+		// Skip first mailbox (already parsed)
+		secondStart := skipMailbox(args)
+		if secondStart >= len(args) {
+			return cmd, oldMb, true // Only have old, will check that one
+		}
+		newMb, ok := extractMailbox(args[secondStart:])
+		if !ok {
+			return cmd, oldMb, true
+		}
+		// Return both mailboxes separated by special marker
+		// Caller needs to check both
+		return cmd, oldMb + "\x00" + newMb, true
+	}
+	
+	// APPEND takes mailbox as first argument
+	if cmd == "APPEND" {
+		folder, ok = extractMailbox(args)
+		return cmd, folder, ok
+	}
+	
+	// COPY and MOVE take source set, then destination mailbox
+	if cmd == "COPY" || cmd == "MOVE" || (cmd == "UID" && hasSubcommand(args, "COPY")) || (cmd == "UID" && hasSubcommand(args, "MOVE")) {
+		// For COPY/MOVE, we care about the destination
+		var destArgs []byte
+		if cmd == "UID" {
+			// Skip the subcommand (COPY/MOVE)
+			fields := bytes.Fields(args)
+			if len(fields) < 2 {
+				return cmd, "", false
+			}
+			// Find where destination starts (after sequence set)
+			destArgs = args[len(fields[0])+len(fields[1]):]
+		} else {
+			// First arg is sequence set, second is destination
+			fields := bytes.Fields(args)
+			if len(fields) < 2 {
+				return cmd, "", false
+			}
+			// Rough approximation: skip first field (sequence set)
+			idx := bytes.Index(args, []byte(" "))
+			if idx < 0 {
+				return cmd, "", false
+			}
+			destArgs = args[idx+1:]
+		}
+		folder, ok = extractMailbox(destArgs)
+		return cmd, folder, ok
+	}
+	
+	return "", "", false
+}
+
+// hasSubcommand checks if args start with a specific UID subcommand
+func hasSubcommand(args []byte, subcmd string) bool {
+	fields := bytes.Fields(args)
+	if len(fields) == 0 {
+		return false
+	}
+	return strings.EqualFold(string(fields[0]), subcmd)
+}
+
+// extractMailbox parses a mailbox name from command arguments.
+// Handles quoted strings and atoms.
+func extractMailbox(args []byte) (string, bool) {
+	args = bytes.TrimLeft(args, " \t")
+	if len(args) == 0 {
+		return "", false
+	}
+	
+	if args[0] == '"' {
+		// Quoted string
+		args = args[1:]
+		var out []byte
+		for i := 0; i < len(args); i++ {
+			if args[i] == '\\' && i+1 < len(args) {
+				out = append(out, args[i+1])
+				i++
+				continue
+			}
+			if args[i] == '"' {
+				return string(out), true
+			}
+			out = append(out, args[i])
+		}
+		return "", false
+	}
+	
+	// Atom - read until space or end
+	for i, b := range args {
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			return string(args[:i]), true
+		}
+	}
+	return string(args), true
+}
+
+// skipMailbox advances past one mailbox argument in the args buffer.
+// Returns the index where the next argument starts.
+func skipMailbox(args []byte) int {
+	args = bytes.TrimLeft(args, " \t")
+	if len(args) == 0 {
+		return len(args)
+	}
+	
+	if args[0] == '"' {
+		// Quoted string - find closing quote
+		i := 1
+		for i < len(args) {
+			if args[i] == '\\' && i+1 < len(args) {
+				i += 2
+				continue
+			}
+			if args[i] == '"' {
+				return i + 1
+			}
+			i++
+		}
+		return len(args)
+	}
+	
+	// Literal - skip {N}\r\n<N bytes>
+	if args[0] == '{' {
+		end := bytes.IndexByte(args, '}')
+		if end < 0 {
+			return len(args)
+		}
+		digits := args[1:end]
+		if len(digits) > 0 && digits[len(digits)-1] == '+' {
+			digits = digits[:len(digits)-1]
+		}
+		n, err := strconv.Atoi(string(digits))
+		if err != nil || n < 0 {
+			return len(args)
+		}
+		// after '}', expect "\r\n"
+		after := end + 1
+		if after+2 > len(args) || args[after] != '\r' || args[after+1] != '\n' {
+			return len(args)
+		}
+		start := after + 2
+		if start+n > len(args) {
+			return len(args)
+		}
+		return start + n
+	}
+	
+	// Atom - read until space or end
+	for i, b := range args {
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			return i
+		}
+	}
+	return len(args)
 }
 
 // mailboxFromResponse extracts the mailbox name from a "* LIST", "* LSUB" or

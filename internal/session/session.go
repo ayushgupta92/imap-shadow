@@ -62,19 +62,33 @@ func (s *Session) copyClientToServer() error {
 	for {
 		s.mu.Lock()
 		authed := s.tracker.User() != ""
+		fltr := s.filter
 		s.mu.Unlock()
-		if authed {
-			_, err := f.CopyTo(s.Server)
-			return err
-		}
-
+		
 		line, rerr := f.ReadLine()
 		if len(line) > 0 {
 			s.mu.Lock()
 			s.tracker.HandleClientLine(line)
 			s.mu.Unlock()
-			if _, werr := s.Server.Write(line); werr != nil {
-				return werr
+			
+			// Check if command should be blocked (only after auth)
+			var blockResponse []byte
+			if authed && fltr != nil {
+				if blocked := fltr.CheckCommand(line); blocked != "" {
+					blockResponse = []byte(blocked)
+				}
+			}
+			
+			if blockResponse != nil {
+				// Send synthetic NO response to client, don't forward command
+				if _, werr := s.Client.Write(blockResponse); werr != nil {
+					return werr
+				}
+			} else {
+				// Forward command to server
+				if _, werr := s.Server.Write(line); werr != nil {
+					return werr
+				}
 			}
 		}
 		if rerr != nil {
@@ -97,7 +111,7 @@ func (s *Session) copyServerToClient() error {
 					s.filter = filter.New(user, s.Rules.For(user))
 				}
 			}
-			fl := s.filter
+			fltr := s.filter
 			s.mu.Unlock()
 			if committed && user != "" && s.OnAuth != nil {
 				s.OnAuth(user)
@@ -106,8 +120,8 @@ func (s *Session) copyServerToClient() error {
 			if s.Rewriter != nil {
 				line = s.Rewriter.Rewrite(line)
 			}
-			if fl != nil {
-				line = fl.Process(line)
+			if fltr != nil {
+				line = fltr.ProcessResponse(line)
 			}
 			if line != nil {
 				if _, werr := s.Client.Write(line); werr != nil {

@@ -65,3 +65,23 @@ hide_personal = true
 [[rules]]
 user          = "newsletter-bot@example.com"
 hide_personal = false
+
+# --- Dynamic Rules -----------------------------------------------------
+# Optional: enable dynamic folder blocking via HTTP API and CSV file.
+# Roundcube plugins can POST to the API to add/remove blocked folders.
+# Changes take effect immediately without restart or SIGHUP.
+#
+# [dynamic]
+# csv_path = "/var/lib/imap-shadow/dynamic-rules.csv"
+# api_addr = "127.0.0.1:8080"
+#
+# CSV format (with header):
+#   user,folder
+#   alice@example.com,Private
+#   bob@example.com,Secret/Work
+#
+# API endpoint: POST http://127.0.0.1:8080/api/v1/rules
+# Request body examples:
+#   {"action": "add", "user": "alice@example.com", "folder": "Private"}
+#   {"action": "remove", "user": "alice@example.com", "folder": "Private"}
+#   {"action": "list", "user": "alice@example.com"}

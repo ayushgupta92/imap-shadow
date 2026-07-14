@@ -23,8 +23,10 @@ import (
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 
+	"github.com/benalbrecht/imap-shadow/internal/api"
 	"github.com/benalbrecht/imap-shadow/internal/capability"
 	"github.com/benalbrecht/imap-shadow/internal/config"
+	"github.com/benalbrecht/imap-shadow/internal/dynamicrules"
 	"github.com/benalbrecht/imap-shadow/internal/proxy"
 )
 
@@ -35,6 +37,26 @@ func main() {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		log.Fatalf("config: %v", err)
+	}
+
+	// Initialize dynamic rules store if configured
+	var dynStore *dynamicrules.Store
+	if cfg.DynamicRules.CSVPath != "" {
+		dynStore, err = dynamicrules.NewStore(cfg.DynamicRules.CSVPath)
+		if err != nil {
+			log.Fatalf("dynamic rules: %v", err)
+		}
+		log.Printf("dynamic rules: loaded from %s", cfg.DynamicRules.CSVPath)
+	}
+
+	// Start HTTP API server for dynamic rule management if configured
+	var apiServer *api.Server
+	if cfg.DynamicRules.APIAddr != "" && dynStore != nil {
+		apiServer, err = api.NewServer(cfg.DynamicRules.APIAddr, dynStore)
+		if err != nil {
+			log.Fatalf("api server: %v", err)
+		}
+		defer apiServer.Shutdown()
 	}
 
 	// Build the proxy with current rules.
@@ -51,7 +73,7 @@ func main() {
 			log.Printf("auth ok: client=%s user=%s", client.RemoteAddr(), user)
 		},
 	}
-	p.SetRules(cfg.CompileRules())
+	p.SetRules(cfg.CompileRules(dynStore))
 
 	// ACME via HTTP-01.
 	tlsCfg, httpHandler, acmeMgr := newACME(cfg)
@@ -94,7 +116,13 @@ func main() {
 					log.Printf("reload: %v", err)
 					continue
 				}
-				p.SetRules(newCfg.CompileRules())
+				// Reload dynamic rules store if path changed
+				if newCfg.DynamicRules.CSVPath != "" && dynStore != nil {
+					if err := dynStore.Load(); err != nil {
+						log.Printf("reload dynamic rules: %v", err)
+					}
+				}
+				p.SetRules(newCfg.CompileRules(dynStore))
 				log.Printf("reload: rules updated")
 			case syscall.SIGINT, syscall.SIGTERM:
 				log.Printf("shutdown: signal %s", sig)
