@@ -20,7 +20,11 @@
 //   - With no matching rule, nothing is hidden.
 package rules
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/benalbrecht/imap-shadow/internal/dynamicrules"
+)
 
 // Rules is the parsed configuration: a global namespace setting plus the
 // list of per-user rule blocks.
@@ -30,6 +34,7 @@ type Rules struct {
 	// HidePersonal. Typical values: "Shared Folders/", "Other Users/".
 	SharedPrefixes []string
 	Users          []UserRule
+	DynamicStore   *dynamicrules.Store
 }
 
 // UserRule is one [[rules]] block from the config file.
@@ -48,11 +53,13 @@ type Matcher struct {
 	hide           []string
 	hidePersonal   bool
 	sharedPrefixes []string
+	dynamicStore   *dynamicrules.Store
+	user           string
 }
 
 // For returns a Matcher with all rules applicable to user merged in.
 func (r *Rules) For(user string) *Matcher {
-	m := &Matcher{sharedPrefixes: r.SharedPrefixes}
+	m := &Matcher{sharedPrefixes: r.SharedPrefixes, dynamicStore: r.DynamicStore, user: user}
 	baseHidePersonal := false
 	exactHasHidePersonal := false
 	exactHidePersonal := false
@@ -86,10 +93,12 @@ func (m *Matcher) ShouldHide(name string) bool {
 }
 
 // HideDecision reports whether name is hidden and a short reason code.
+// Checks static rules first, then dynamic rules. Dynamic rules take precedence.
 func (m *Matcher) HideDecision(name string) (bool, string) {
 	if strings.EqualFold(name, "INBOX") {
 		return false, "inbox-exempt"
 	}
+	// Check static rules first
 	for _, h := range m.hide {
 		if name == h || strings.HasPrefix(name, h+"/") {
 			return true, "hide-rule"
@@ -105,6 +114,12 @@ func (m *Matcher) HideDecision(name string) (bool, string) {
 		}
 		if !shared {
 			return true, "hide-personal"
+		}
+	}
+	// Check dynamic rules (take precedence over static visibility)
+	if m.dynamicStore != nil && m.user != "" {
+		if m.dynamicStore.IsBlocked(m.user, name) {
+			return true, "dynamic-block"
 		}
 	}
 	return false, "visible"

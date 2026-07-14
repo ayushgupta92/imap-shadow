@@ -11,17 +11,25 @@ package config
 import (
 	"github.com/BurntSushi/toml"
 
+	"github.com/benalbrecht/imap-shadow/internal/dynamicrules"
 	"github.com/benalbrecht/imap-shadow/internal/rules"
 )
 
 // Config is the on-disk shape of imap-shadow.toml.
 type Config struct {
-	Listen     Listen     `toml:"listen"`
-	ACME       ACME       `toml:"acme"`
-	Upstream   Upstream   `toml:"upstream"`
-	Capability Capability `toml:"capability"`
-	Namespace  Namespace  `toml:"namespace"`
-	Rules      []Rule     `toml:"rules"`
+	Listen       Listen       `toml:"listen"`
+	ACME         ACME         `toml:"acme"`
+	Upstream     Upstream     `toml:"upstream"`
+	Capability   Capability   `toml:"capability"`
+	Namespace    Namespace    `toml:"namespace"`
+	Rules        []Rule       `toml:"rules"`
+	DynamicRules DynamicRules `toml:"dynamic"`
+}
+
+// DynamicRules configures dynamic folder blocking.
+type DynamicRules struct {
+	CSVPath string `toml:"csv_path"`
+	APIAddr string `toml:"api_addr"`
 }
 
 // Listen controls the public IMAPS endpoint.
@@ -82,10 +90,11 @@ func Load(path string) (*Config, error) {
 }
 
 // CompileRules turns the on-disk rule blocks into the form used at
-// match-time.
-func (c *Config) CompileRules() *rules.Rules {
+// match-time. It accepts an optional dynamic rules store.
+func (c *Config) CompileRules(store *dynamicrules.Store) *rules.Rules {
 	out := &rules.Rules{
 		SharedPrefixes: c.Namespace.SharedPrefixes,
+		DynamicStore:   store,
 	}
 	for _, r := range c.Rules {
 		out.Users = append(out.Users, rules.UserRule{

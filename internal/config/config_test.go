@@ -106,7 +106,7 @@ func TestRulesProducesCompiledRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := c.CompileRules()
+	r := c.CompileRules(nil)
 	if len(r.SharedPrefixes) != 2 {
 		t.Errorf("compiled prefixes=%v", r.SharedPrefixes)
 	}
@@ -169,7 +169,7 @@ hide_personal = false
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := c.CompileRules()
+	r := c.CompileRules(nil)
 	if !r.For("bob@example.com").ShouldHide("Sent") {
 		t.Error("wildcard hide_personal=true must hide personal folders for bob")
 	}

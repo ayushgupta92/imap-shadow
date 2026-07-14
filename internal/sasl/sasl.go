@@ -260,5 +260,7 @@ func decodeSaslname(b []byte) string {
 
 // zero overwrites the slice with NUL bytes.
 func zero(b []byte) {
-	clear(b)
+	for i := range b {
+		b[i] = 0
+	}
 }
